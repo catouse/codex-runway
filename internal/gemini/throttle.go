@@ -12,8 +12,7 @@ const (
 	RateLimitBackoffMax = time.Hour
 )
 
-// QuotaThrottle holds accounts back after a 429. Keys are account ids; a
-// 429 is a wait, never a reason to rotate tokens.
+// QuotaThrottle tracks HTTP 429 backoff for scheduled quota reads by account ID.
 type QuotaThrottle struct {
 	mu    sync.Mutex
 	state map[string]throttleState
@@ -24,7 +23,7 @@ type throttleState struct {
 	blockedUntil time.Time
 }
 
-// Wait reports how long id must still wait; zero means a request may start.
+// Wait reports how long a 429 still holds id back; zero means none does.
 func (t *QuotaThrottle) Wait(id string, now time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -58,7 +57,7 @@ func (t *QuotaThrottle) ObserveRateLimit(id string, now time.Time, e *RateLimite
 	return wait
 }
 
-// Succeeded clears the backoff of id.
+// Succeeded clears the 429 backoff of id after a successful quota read.
 func (t *QuotaThrottle) Succeeded(id string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

@@ -433,6 +433,16 @@ func (s *Settings) SetShareCodexDesktopProjects(on bool) bool {
 	return s.Update(func(p *store.Preferences) { p.ShareCodexDesktopProjects = on })
 }
 
+// SetGeminiQuotaEnabled controls automatic Gemini quota reads.
+func (s *Settings) SetGeminiQuotaEnabled(on bool) bool {
+	return s.Update(func(p *store.Preferences) { p.GeminiQuotaEnabled = on })
+}
+
+// SetGeminiQuotaCredentialFallback allows credential-based requests when agy is absent.
+func (s *Settings) SetGeminiQuotaCredentialFallback(on bool) bool {
+	return s.Update(func(p *store.Preferences) { p.GeminiQuotaCredentialFallback = on })
+}
+
 // SetDisableMainPanelAnimation skips or restores the native panel animation.
 func (s *Settings) SetDisableMainPanelAnimation(on bool) bool {
 	return s.Update(func(p *store.Preferences) { p.DisableMainPanelAnimation = on })
@@ -462,6 +472,12 @@ func (s *Settings) SetProxyTestURL(v string) bool {
 // SetQuotaResetTimeFormat selects how the quota rows show the next reset.
 func (s *Settings) SetQuotaResetTimeFormat(v store.ResetTimeFormat) bool {
 	return s.Update(func(p *store.Preferences) { p.QuotaResetTimeFormat = v })
+}
+
+// SetQuotaDisplayMode selects whether independent quota rows show remaining or
+// used percentage.
+func (s *Settings) SetQuotaDisplayMode(v store.QuotaDisplayMode) bool {
+	return s.Update(func(p *store.Preferences) { p.QuotaDisplayMode = v })
 }
 
 // SetTokenUsageChartStyle selects the token usage chart style.

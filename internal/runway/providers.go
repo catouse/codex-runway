@@ -221,6 +221,10 @@ const (
 	GeminiRateLimited
 	GeminiQuotaParseFailed
 	GeminiFailed
+	// GeminiQuotaOff: automatic quota reads are off and no reading is cached.
+	GeminiQuotaOff
+	// GeminiQuotaUnavailable: no permitted quota source is available.
+	GeminiQuotaUnavailable
 )
 
 // GeminiState is the Gemini view used by the status bar, widget and panel.
@@ -242,9 +246,12 @@ type GeminiState struct {
 	// GeminiSubscriptionRequired, "" when the service named none.
 	ValidationURL string
 	LastError     string
-	Refreshing    bool
-	Widget        *export.ProviderSnapshot
-	Detail        any
+	// Notice describes a cached reading that is no longer updating.
+	Notice          string
+	Refreshing      bool
+	QuotaRefreshing bool
+	Widget          *export.ProviderSnapshot
+	Detail          any
 	// Cost, Heatmap, RecentSessions and Speed come from the local
 	// Antigravity conversations; LocalError is the error of their last
 	// scan, kept apart from the quota state of LastError.
@@ -267,16 +274,25 @@ type GeminiAccountQuota struct {
 	UsedPercent int
 	ResetsAt    time.Time
 	UpdatedAt   time.Time
+	Notice      string
 }
+
+// GeminiRefreshMode distinguishes account sync from quota reads.
+type GeminiRefreshMode uint8
+
+const (
+	GeminiSync GeminiRefreshMode = iota
+	GeminiScheduled
+	GeminiManual
+)
 
 // GeminiProvider is the Gemini seam. Locking matches GrokProvider: State must
 // be quick and must not call back into the Service, and the onChange callback
 // must run without holding any lock State takes.
 type GeminiProvider interface {
 	State(now time.Time) GeminiState
-	// Refresh refetches the Gemini quota and accounts. force is a manual
-	// refresh, which may skip the automatic spacing.
-	Refresh(ctx context.Context, force bool) error
+	// Refresh syncs accounts and reads the current quota in either quota mode.
+	Refresh(ctx context.Context, mode GeminiRefreshMode) error
 	// RefreshLocal rescans the local sessions, like GrokProvider.RefreshLocal.
 	RefreshLocal(ctx context.Context) error
 	SetOnChange(fn func())

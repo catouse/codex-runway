@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,6 +35,7 @@ func geminiTestModule(t *testing.T) *gemini.Module {
 	t.Helper()
 	home := t.TempDir()
 	mod := newGeminiModule(home, "test")
+	mod.DiscoverAGY = func() string { return "" }
 	if got := mod.Store.Root(); !strings.HasPrefix(got, home) {
 		t.Fatalf("store root %q is outside the temporary home", got)
 	}
@@ -41,6 +43,10 @@ func geminiTestModule(t *testing.T) *gemini.Module {
 		t.Fatalf("the module must use the test keychain, got %T", mod.Store.Official.Keychain)
 	}
 	return mod
+}
+
+func geminiTestQuotaView(automatic bool) geminiViewOptions {
+	return geminiViewOptions{automatic: automatic, credentialFallback: true}
 }
 
 func saveGeminiAccounts(t *testing.T, mod *gemini.Module, current string, accounts ...gemini.ManagedAccount) {
@@ -62,11 +68,11 @@ func geminiSnapshotJSON(t *testing.T, snap gemini.QuotaSnapshot) json.RawMessage
 func TestGeminiStateWithoutAccounts(t *testing.T) {
 	l := l10n.New("en")
 	mod := geminiTestModule(t)
-	st := buildGeminiState(mod, l, func() bool { return false })
+	st := buildGeminiState(mod, l, geminiViewOptions{clientInstalled: func() bool { return false }})
 	if st.Availability != runway.GeminiNotInstalled || st.LastError != l.Text(l10n.KeyGeminiNotInstalled) {
 		t.Fatalf("not installed: %+v", st)
 	}
-	st = buildGeminiState(mod, l, func() bool { return true })
+	st = buildGeminiState(mod, l, geminiViewOptions{clientInstalled: func() bool { return true }})
 	if st.Availability != runway.GeminiNotLoggedIn {
 		t.Fatalf("installed without login: %v", st.Availability)
 	}
@@ -98,7 +104,7 @@ func TestGeminiStateOrdersQuotaWindowsAndKeepsCredits(t *testing.T) {
 		ID: "a", Identity: gemini.Identity{Subject: "1", Email: "a@example.com"}, LastQuotaAt: &now,
 		CachedQuota: geminiSnapshotJSON(t, snap),
 	})
-	st := buildGeminiState(mod, l, nil)
+	st := buildGeminiState(mod, l, geminiTestQuotaView(true))
 	if st.Availability != runway.GeminiReady || st.TierKind != string(gemini.TierPro) || st.Plan != "Pro" {
 		t.Fatalf("state: %v %q %q", st.Availability, st.TierKind, st.Plan)
 	}
@@ -138,7 +144,7 @@ func TestGeminiStateFallsBackToModelFractions(t *testing.T) {
 		{ID: "none", DisplayName: "No quota"},
 	}}
 	saveGeminiAccounts(t, mod, "a", gemini.ManagedAccount{ID: "a", Identity: gemini.Identity{Subject: "1"}, CachedQuota: geminiSnapshotJSON(t, snap)})
-	st := buildGeminiState(mod, l, nil)
+	st := buildGeminiState(mod, l, geminiTestQuotaView(true))
 	if len(st.Meters) != 2 || st.Meters[0].Title != "Pro" || st.Meters[0].Source != runway.SourceStandard || st.Meters[1].Source != runway.SourceModelSpecific {
 		t.Fatalf("meters: %+v", st.Meters)
 	}
@@ -175,7 +181,7 @@ func TestGeminiValidationKeepsItsPage(t *testing.T) {
 	mod := geminiTestModule(t)
 	snap := gemini.QuotaSnapshot{Validation: &gemini.Validation{Reason: "verify", URL: "https://accounts.example.test/verify"}}
 	saveGeminiAccounts(t, mod, "a", gemini.ManagedAccount{ID: "a", Identity: gemini.Identity{Subject: "1"}, LastError: gemini.ErrorCodeValidationRequired, CachedQuota: geminiSnapshotJSON(t, snap)})
-	st := buildGeminiState(mod, l, nil)
+	st := buildGeminiState(mod, l, geminiTestQuotaView(true))
 	if st.Availability != runway.GeminiValidationRequired || st.ValidationURL != snap.Validation.URL {
 		t.Fatalf("state: %v %q", st.Availability, st.ValidationURL)
 	}
@@ -186,10 +192,12 @@ func TestGeminiValidationKeepsItsPage(t *testing.T) {
 
 func TestGeminiRefreshUsesTheTemporaryHomeOnly(t *testing.T) {
 	mod := geminiTestModule(t)
-	b := newGeminiBridge(mod, filepath.Dir(mod.Store.Root()), store.DefaultPreferences(), nil)
+	prefs := store.DefaultPreferences()
+	prefs.GeminiQuotaCredentialFallback = true
+	b := newGeminiBridge(mod, filepath.Dir(mod.Store.Root()), prefs, nil)
 	changed := 0
 	b.SetOnChange(func() { changed++ })
-	if err := b.Refresh(context.Background(), true); err != nil {
+	if err := b.Refresh(context.Background(), runway.GeminiManual); err != nil {
 		t.Fatal(err)
 	}
 	if st := b.State(time.Now()); st.Availability != runway.GeminiNotLoggedIn && st.Availability != runway.GeminiNotInstalled {
@@ -200,6 +208,78 @@ func TestGeminiRefreshUsesTheTemporaryHomeOnly(t *testing.T) {
 	}
 	if err := b.RefreshLocal(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGeminiRefreshReturnsLocalizedIndexFailure(t *testing.T) {
+	mod := geminiTestModule(t)
+	saveGeminiAccounts(t, mod, "")
+	if err := os.WriteFile(mod.Store.IndexPath(), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, indexErr := mod.Store.LoadIndex()
+	if indexErr == nil {
+		t.Fatal("corrupt account index was accepted")
+	}
+	prefs := store.DefaultPreferences()
+	prefs.Language = store.LanguageEnglish
+	b := newGeminiBridge(mod, filepath.Dir(mod.Store.Root()), prefs, nil)
+	l := l10n.New("en")
+	want := accountFailure(l, l.Text(l10n.KeyGeminiRefreshFailed), indexErr)
+	for _, mode := range []runway.GeminiRefreshMode{runway.GeminiManual, runway.GeminiScheduled} {
+		err := b.Refresh(context.Background(), mode)
+		if err == nil || err.Error() != want {
+			t.Fatalf("refresh mode %v returned %v, want %q", mode, err, want)
+		}
+		if state := b.State(time.Now()); state.Availability != runway.GeminiFailed || state.LastError != want {
+			t.Fatalf("refresh mode %v produced availability %v and error %q", mode, state.Availability, state.LastError)
+		}
+	}
+}
+
+// With reads off the cached reading stays, with a notice naming its time;
+// only an account without one shows the off state.
+func TestGeminiStateKeepsCachedQuotaWhileReadsAreOff(t *testing.T) {
+	l := l10n.New("en")
+	mod := geminiTestModule(t)
+	now := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
+	snap := gemini.QuotaSnapshot{Tier: gemini.Tier{Kind: gemini.TierPro}, UpdatedAt: now,
+		Buckets: []gemini.QuotaBucket{{ID: "g5", Family: gemini.FamilyGemini, Window: gemini.WindowFiveHour, RemainingFraction: 0.5}}}
+	acc := gemini.ManagedAccount{ID: "a", Identity: gemini.Identity{Subject: "1"}, LastQuotaAt: &now, CachedQuota: geminiSnapshotJSON(t, snap)}
+	saveGeminiAccounts(t, mod, "a", acc)
+	st := buildGeminiState(mod, l, geminiTestQuotaView(false))
+	if st.Availability != runway.GeminiReady || len(st.Meters) != 1 || len(st.AccountQuotas["a"].Meters) != 1 || st.Plan == "" {
+		t.Fatalf("off keeps the reading: %+v", st)
+	}
+	if want := l.Textf(l10n.KeyGeminiQuotaOffStale, now.Local().Format("01-02 15:04")); st.Notice != want {
+		t.Fatalf("notice = %q, want %q", st.Notice, want)
+	}
+	if on := buildGeminiState(mod, l, geminiTestQuotaView(true)); on.Availability != runway.GeminiReady || len(on.Meters) != 1 || on.Notice != "" {
+		t.Fatalf("on: %+v", on)
+	}
+
+	acc.CachedQuota, acc.LastQuotaAt = nil, nil
+	saveGeminiAccounts(t, mod, "a", acc)
+	st = buildGeminiState(mod, l, geminiTestQuotaView(false))
+	if st.Availability != runway.GeminiQuotaOff || len(st.Meters) != 0 || st.LastError != l.Text(l10n.KeyGeminiQuotaOff) {
+		t.Fatalf("off without a reading: %+v", st)
+	}
+	if geminiWidget(st).Availability != export.Unavailable {
+		t.Fatal("widget without a reading")
+	}
+	if st.Accounts.ActiveID != "a" || len(st.Accounts.Sidebar) != 1 {
+		t.Fatal("accounts stay visible while reads are off")
+	}
+	acc.LastError = gemini.ErrorCodeRateLimited
+	saveGeminiAccounts(t, mod, "a", acc)
+	if st := buildGeminiState(mod, l, geminiTestQuotaView(false)); st.Availability != runway.GeminiRateLimited {
+		t.Fatalf("manual refresh failure while off: %v", st.Availability)
+	}
+
+	acc.RequiresReauth = true
+	saveGeminiAccounts(t, mod, "a", acc)
+	if st := buildGeminiState(mod, l, geminiTestQuotaView(false)); st.Availability != runway.GeminiReauthRequired {
+		t.Fatalf("reauth while off: %v", st.Availability)
 	}
 }
 

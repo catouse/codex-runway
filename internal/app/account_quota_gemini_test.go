@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func geminiQuotaFixture(t *testing.T, l l10n.Localizer, now time.Time) (codex.Ma
 		ID: "one", Identity: gemini.Identity{Subject: "1", Email: "personal@example.com", Name: "Personal"}, LastQuotaAt: &now,
 		CachedQuota: geminiSnapshotJSON(t, snap),
 	})
-	st := buildGeminiState(mod, l, nil)
+	st := buildGeminiState(mod, l, geminiTestQuotaView(true))
 	if len(st.Accounts.Sidebar) != 1 {
 		t.Fatalf("sidebar: %+v", st.Accounts.Sidebar)
 	}
@@ -95,4 +96,109 @@ func TestGeminiAccountRowsShowQuotaAndControls(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestGeminiAccountRowRefreshWithAutomaticReadsOff(t *testing.T) {
+	e := newEnv(t, nil)
+	if err := e.s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	e.s.SetGeminiQuotaEnabled(false)
+	e.s.SetGeminiQuotaCredentialFallback(true)
+	e.settle()
+	u := newSettingsUI(e.s, SettingsOptions{})
+	f := &accountForm{kind: accountKindGemini}
+	mod := geminiTestModule(t)
+	mod.RunningProcessIDs = func(context.Context) ([]int, error) {
+		t.Error("quota refresh inspected running processes")
+		return nil, nil
+	}
+	mod.Quota = func(context.Context, string) (gemini.QuotaSnapshot, error) {
+		return gemini.QuotaSnapshot{UpdatedAt: time.Now()}, nil
+	}
+	data, err := gemini.NewCredential("fixture", "", "", time.Now().Add(time.Hour)).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := mod.Store.Upsert(data, gemini.Identity{Subject: "fixture"}, gemini.UpsertOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &liveApp{
+		geminiMod: mod,
+		geminiB:   newGeminiBridge(mod, t.TempDir(), e.s.Prefs(), nil),
+		svc:       runway.New(runway.Options{Preferences: e.s.Prefs()}),
+	}
+	t.Cleanup(rt.svc.Close)
+	acc := codex.ManagedAccount{ID: account.ID, DisplayName: "Fixture"}
+	tt := ui.NewTester(func(c *ui.Context) {
+		applyTheme(c)
+		ui.Column(c).Fill().Children(func() { renderGeminiAccountRow(c, u, f, rt, acc, rowPlace{}, "", false) })
+	}, 640, 320)
+	if err := tt.Click(u.L().Text(l10n.KeyRefresh)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		e.q.drain()
+		return len(f.refreshing) == 0
+	})
+	if u.noticeOpen {
+		t.Fatalf("refresh did not complete successfully: %q", u.notice)
+	}
+	idx, err := mod.Store.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed, ok := idx.Account(acc.ID); !ok || len(refreshed.CachedQuota) == 0 {
+		t.Fatal("clicking refresh did not save the account quota")
+	}
+}
+
+func TestGeminiQuotaSettingsShowCLIAndSeparateAutomaticReads(t *testing.T) {
+	e := newEnv(t, nil)
+	if err := e.s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	e.s.SetLanguage(store.LanguageEnglish)
+	e.settle()
+	u := newSettingsUI(e.s, SettingsOptions{})
+	l := u.L()
+	f := &accountForm{kind: accountKindGemini}
+	const width = 640
+	var path string
+	tt := ui.NewTester(func(c *ui.Context) {
+		applyTheme(c)
+		ui.Column(c).Fill().Padding(16).Children(func() { geminiQuotaToggles(c, u, f, path) })
+	}, width, 340)
+	automatic, autoHint := l.Text(l10n.KeyGeminiQuotaReads), l.Text(l10n.KeyGeminiQuotaReadsHint)
+	fallback, riskHint := l.Text(l10n.KeyGeminiQuotaCredentialFallback), l.Text(l10n.KeyGeminiQuotaCredentialFallbackHint)
+	missing := l.Text(l10n.KeyGeminiQuotaAGYMissing)
+	if e.s.Prefs().GeminiQuotaCredentialFallback {
+		t.Fatal("credential quota requests must be off by default")
+	}
+	assertHintUnder := func(label, hint string) {
+		t.Helper()
+		first, labelOK := tt.Find(label)
+		second, hintOK := tt.Find(hint)
+		if !labelOK || !hintOK || second.Y < first.Y+first.H || first.X != second.X {
+			t.Fatalf("%q should appear under %q, got %q", hint, label, tt.Texts())
+		}
+	}
+	assertHintUnder(automatic, autoHint)
+	assertHintUnder(fallback, riskHint)
+	assertHintUnder(riskHint, missing)
+	path = "/test/bin/agy"
+	tt.Frame()
+	detected := l.Textf(l10n.KeyGeminiQuotaAGYDetected, path)
+	assertHintUnder(riskHint, detected)
+	if hasExact(tt, missing) {
+		t.Fatal("the missing status remained after agy was detected")
+	}
+	first, _ := tt.Find(automatic)
+	last, _ := tt.Find(autoHint)
+	tt.ClickAt(width-46, (first.Y+last.Y+last.H)/2)
+	if e.s.Prefs().GeminiQuotaEnabled || e.s.Prefs().GeminiQuotaCredentialFallback {
+		t.Fatal("the automatic switch did not toggle independently")
+	}
+	e.settle()
 }

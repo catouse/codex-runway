@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -48,8 +49,13 @@ func newModuleEnv(t *testing.T) moduleEnv {
 		Store: env.store, OAuth: o.client(), Quota: q.fetch,
 		RunningProcessIDs: func(context.Context) ([]int, error) { return nil, nil },
 		Now:               func() time.Time { return testNow },
+		AGYTier:           func(context.Context, string, string) (Tier, error) { return Tier{}, ErrAGYUnavailable },
 	}
 	return moduleEnv{testEnv: env, module: m, oauth: o, quota: q}
+}
+
+func (e moduleEnv) refreshDirect(ctx context.Context, target RefreshTarget) RefreshReport {
+	return e.module.RefreshWithCredentialFallback(ctx, target, func() bool { return true })
 }
 
 func (e moduleEnv) setOfficial(data []byte) { e.keychain.data, e.keychain.has = data, true }
@@ -187,7 +193,7 @@ func TestRefreshCurrentRetriesAfter401AndSyncsOfficial(t *testing.T) {
 	e.setOfficial(official)
 	writeFile(t, files[0], official)
 	e.quota.errs = []error{ErrUnauthorized, nil}
-	report := e.module.Refresh(ctx, RefreshTarget{Kind: RefreshCurrent})
+	report := e.refreshDirect(ctx, RefreshTarget{Kind: RefreshCurrent})
 	if len(report.Outcomes) != 1 || report.Outcomes[0].Err != nil || report.Outcomes[0].Snapshot == nil {
 		t.Fatalf("report = %+v", report.Outcomes)
 	}
@@ -208,7 +214,7 @@ func TestRefreshCurrentRetriesAfter401AndSyncsOfficial(t *testing.T) {
 	}
 
 	e.quota.errs = []error{ErrUnauthorized, ErrUnauthorized}
-	report = e.module.Refresh(ctx, RefreshTarget{Kind: RefreshCurrent})
+	report = e.refreshDirect(ctx, RefreshTarget{Kind: RefreshCurrent})
 	if err := report.Outcomes[0].Err; !errors.Is(err, ErrAuthenticationRequired) || !report.Outcomes[0].RetainedStaleSnapshot {
 		t.Fatalf("second 401: %v", err)
 	}
@@ -218,12 +224,13 @@ func TestRefreshCurrentRetriesAfter401AndSyncsOfficial(t *testing.T) {
 	}
 }
 
-func TestRefreshNonCurrentTouchesOnlyManagedCopy(t *testing.T) {
+func TestManualRefreshReadsOneOrAllAccounts(t *testing.T) {
 	e := newModuleEnv(t)
 	ctx := context.Background()
 	official := credJSON(t, "a0", "r0", idToken("s0", "zero@example.com"), testNow.Add(time.Hour))
 	e.setOfficial(official)
-	if _, err := e.module.Load(ctx); err != nil {
+	state, err := e.module.Load(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
 	expired := credJSON(t, "old", "r1", idToken("s1", "one@example.com"), testNow.Add(5*time.Minute))
@@ -232,9 +239,9 @@ func TestRefreshNonCurrentTouchesOnlyManagedCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	saves := e.keychain.saves
-	report := e.module.Refresh(ctx, RefreshTarget{Kind: RefreshAccount, ID: acc.ID})
-	if report.Outcomes[0].Err != nil {
-		t.Fatal(report.Outcomes[0].Err)
+	report := e.refreshDirect(ctx, RefreshTarget{Kind: RefreshAccount, ID: acc.ID})
+	if len(report.Outcomes) != 1 || report.Outcomes[0].Err != nil || report.Outcomes[0].AccountID != acc.ID || report.Outcomes[0].Snapshot == nil {
+		t.Fatalf("single account outcomes = %+v", report.Outcomes)
 	}
 	if e.keychain.saves != saves {
 		t.Fatal("non-current refresh wrote the official login")
@@ -242,42 +249,168 @@ func TestRefreshNonCurrentTouchesOnlyManagedCopy(t *testing.T) {
 	if data, _ := e.store.LoadCredentialData(acc.ID); mustCred(t, data).AccessToken != "fresh-1" {
 		t.Fatal("managed copy not refreshed")
 	}
+	if len(e.quota.tokens) != 1 || e.quota.tokens[0] != "fresh-1" {
+		t.Fatalf("read with %v", e.quota.tokens)
+	}
 
-	e.oauth.tokenStatus, e.oauth.tokenBody = 400, `{"error":"invalid_grant"}`
-	writeExpired := credJSON(t, "old", "r1", idToken("s1", "one@example.com"), testNow.Add(-time.Minute))
-	if err := e.store.SaveCredentialData(acc.ID, writeExpired); err != nil {
-		t.Fatal(err)
+	report = e.refreshDirect(ctx, RefreshTarget{Kind: RefreshAll})
+	if len(report.Outcomes) != 2 {
+		t.Fatalf("all outcomes = %d, want 2", len(report.Outcomes))
 	}
-	report = e.module.Refresh(ctx, RefreshTarget{Kind: RefreshAccount, ID: acc.ID})
-	if !errors.Is(report.Outcomes[0].Err, ErrAuthenticationRequired) {
-		t.Fatalf("invalid_grant: %v", report.Outcomes[0].Err)
+	current, other := report.Outcomes[0], report.Outcomes[1]
+	if current.AccountID != state.CurrentAccountID || current.Err != nil || len(current.Snapshot) == 0 {
+		t.Fatalf("current account not refreshed: %v", current.Err)
 	}
-	idx, _ := e.store.LoadIndex()
-	if a, _ := idx.Account(acc.ID); !a.RequiresReauth || a.LastError != ErrorCodeAuthenticationNeeded {
-		t.Fatalf("flags = %+v", a)
+	if other.AccountID != acc.ID || other.Err != nil || len(other.Snapshot) == 0 {
+		t.Fatalf("second account not refreshed again: %v", other.Err)
+	}
+	if !slices.Equal(e.quota.tokens, []string{"fresh-1", "a0", "fresh-1"}) {
+		t.Fatalf("quota read order = %v", e.quota.tokens)
+	}
+	if e.keychain.saves != saves {
+		t.Fatal("batch refresh changed the official login")
 	}
 }
 
-func TestRefreshRateLimitAndValidation(t *testing.T) {
+func TestManualRefreshAllWithoutCurrentAccount(t *testing.T) {
+	e := newModuleEnv(t)
+	for _, sub := range []string{"one", "two"} {
+		data := credJSON(t, sub, "fixture-"+sub, "", testNow.Add(time.Hour))
+		if _, err := e.store.Upsert(data, Identity{Subject: sub}, UpsertOptions{Now: testNow}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := e.refreshDirect(context.Background(), RefreshTarget{Kind: RefreshAll})
+	if len(report.Outcomes) != 2 || len(e.quota.tokens) != 2 {
+		t.Fatalf("got %d outcomes and %d quota reads, want 2 each", len(report.Outcomes), len(e.quota.tokens))
+	}
+	for _, out := range report.Outcomes {
+		if out.Err != nil || len(out.Snapshot) == 0 {
+			t.Fatalf("refresh failed: %v", out.Err)
+		}
+	}
+	if e.keychain.saves != 0 {
+		t.Fatal("refresh all changed the official login")
+	}
+}
+
+func TestCurrentQuotaReadsConsecutivelyWithoutClient(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind RefreshTargetKind
+	}{{"manual", RefreshCurrent}, {"scheduled", RefreshScheduled}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newModuleEnv(t)
+			acc := e.login(t, "s0", "zero@example.com", "r0")
+			e.module.RunningProcessIDs = func(context.Context) ([]int, error) {
+				t.Fatal("quota refresh inspected client processes")
+				return nil, nil
+			}
+			unavailable := &StatusError{Method: "retrieveUserQuotaSummary", StatusCode: 503}
+			e.quota.errs = []error{unavailable, nil, nil}
+			for _, want := range []error{unavailable, nil, nil} {
+				report := e.refreshDirect(context.Background(), RefreshTarget{Kind: tc.kind})
+				if len(report.Outcomes) != 1 || report.Outcomes[0].AccountID != acc.ID || report.Outcomes[0].Err != want || (report.Outcomes[0].Snapshot != nil) != (want == nil) {
+					t.Fatalf("outcomes = %+v, want error %v", report.Outcomes, want)
+				}
+			}
+			if len(e.quota.tokens) != 3 || e.oauth.refreshCalls != 0 {
+				t.Fatalf("quota reads = %d, token refreshes = %d", len(e.quota.tokens), e.oauth.refreshCalls)
+			}
+			updated, err := e.module.requireAccount(acc.ID)
+			if err != nil || updated.LastError != "" || updated.LastQuotaAt == nil || !updated.LastQuotaAt.Equal(testNow) {
+				t.Fatalf("account after retry = %+v, err = %v", updated, err)
+			}
+		})
+	}
+}
+
+func TestScheduledRefreshIsolatesAccountRateLimits(t *testing.T) {
 	e := newModuleEnv(t)
 	ctx := context.Background()
-	e.setOfficial(credJSON(t, "a0", "r0", idToken("s0", "zero@example.com"), testNow.Add(time.Hour)))
-	e.quota.errs = []error{&RateLimitedError{}}
-	report := e.module.Refresh(ctx, RefreshTarget{Kind: RefreshCurrent})
-	if !isErr[*RateLimitedError](report.Outcomes[0].Err) {
-		t.Fatalf("429: %v", report.Outcomes[0].Err)
+	a := e.login(t, "a", "a@example.com", "r0")
+	b := e.login(t, "b", "b@example.com", "r1")
+	scheduled := RefreshTarget{Kind: RefreshScheduled}
+	if report := e.refreshDirect(ctx, scheduled); len(report.Outcomes) != 1 || report.Outcomes[0].Snapshot == nil {
+		t.Fatalf("initial scheduled refresh = %+v", report.Outcomes)
 	}
-	calls := len(e.quota.tokens)
-	report = e.module.Refresh(ctx, RefreshTarget{Kind: RefreshCurrent})
-	var rl *RateLimitedError
-	if !errors.As(report.Outcomes[0].Err, &rl) || rl.RetryAfter != RateLimitBackoffStart || len(e.quota.tokens) != calls {
-		t.Fatal("backoff must hold the account back without a request")
+	serviceLimit := &RateLimitedError{}
+	e.quota.errs = []error{serviceLimit}
+	if report := e.refreshDirect(ctx, scheduled); len(report.Outcomes) != 1 || report.Outcomes[0].AccountID != a.ID || report.Outcomes[0].Err != serviceLimit {
+		t.Fatalf("scheduled service 429 for A = %+v", report.Outcomes)
 	}
 
-	e.module.throttle.Succeeded(report.Outcomes[0].AccountID)
+	if _, err := e.module.Apply(ctx, Command{Kind: CommandMakeCurrent, ID: b.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if report := e.refreshDirect(ctx, scheduled); len(report.Outcomes) != 1 || report.Outcomes[0].AccountID != b.ID || report.Outcomes[0].Snapshot == nil {
+		t.Fatalf("scheduled refresh for B while A is limited = %+v", report.Outcomes)
+	}
+	if _, err := e.module.Apply(ctx, Command{Kind: CommandMakeCurrent, ID: a.ID}); err != nil {
+		t.Fatal(err)
+	}
+	report := e.refreshDirect(ctx, scheduled)
+	var limit *RateLimitedError
+	if len(report.Outcomes) != 1 || report.Outcomes[0].AccountID != a.ID || !report.Outcomes[0].RetainedStaleSnapshot ||
+		!errors.As(report.Outcomes[0].Err, &limit) || !limit.HasRetryAfter || limit.RetryAfter != RateLimitBackoffStart {
+		t.Fatalf("scheduled refresh for A after B succeeded = %+v", report.Outcomes)
+	}
+	if !slices.Equal(e.quota.tokens, []string{"acc-a", "acc-a", "acc-b"}) {
+		t.Fatalf("scheduled quota requests = %v", e.quota.tokens)
+	}
+}
+
+func TestManualRefreshBypassesAccountRateLimits(t *testing.T) {
+	e := newModuleEnv(t)
+	ctx := context.Background()
+	a := e.login(t, "a", "a@example.com", "r0")
+	b := e.login(t, "b", "b@example.com", "r1")
+	all := RefreshTarget{Kind: RefreshAll}
+	oneA := RefreshTarget{Kind: RefreshAccount, ID: a.ID}
+	firstLimit := &RateLimitedError{}
+	e.quota.errs = []error{firstLimit, firstLimit}
+	if report := e.refreshDirect(ctx, all); len(report.Outcomes) != 2 || report.Outcomes[0].Err != firstLimit || report.Outcomes[1].Err != firstLimit {
+		t.Fatalf("initial batch 429s = %+v", report.Outcomes)
+	}
+
+	for _, tc := range []struct {
+		target RefreshTarget
+		ids    []string
+	}{
+		{RefreshTarget{Kind: RefreshCurrent}, []string{a.ID}},
+		{oneA, []string{a.ID}},
+		{RefreshTarget{Kind: RefreshAccount, ID: b.ID}, []string{b.ID}},
+		{all, []string{a.ID, b.ID}},
+	} {
+		serverRetry := &RateLimitedError{RetryAfter: time.Second, HasRetryAfter: true}
+		e.quota.errs = []error{serverRetry, serverRetry}
+		report := e.refreshDirect(ctx, tc.target)
+		if len(report.Outcomes) != len(tc.ids) {
+			t.Fatalf("manual target %v: %+v", tc.target, report.Outcomes)
+		}
+		for i, id := range tc.ids {
+			if out := report.Outcomes[i]; out.AccountID != id || out.Err != serverRetry {
+				t.Fatalf("manual target %v did not return the service result for %s: %+v", tc.target, id, out)
+			}
+		}
+	}
+	if report := e.refreshDirect(ctx, oneA); len(report.Outcomes) != 1 || report.Outcomes[0].Snapshot == nil {
+		t.Fatalf("manual retry for A = %+v", report.Outcomes)
+	}
+	if report := e.refreshDirect(ctx, RefreshTarget{Kind: RefreshScheduled}); len(report.Outcomes) != 1 || report.Outcomes[0].Snapshot == nil {
+		t.Fatalf("scheduled refresh for A after manual success = %+v", report.Outcomes)
+	}
+}
+
+func TestRefreshRetainsQuotaAndValidationLink(t *testing.T) {
+	e := newModuleEnv(t)
+	ctx := context.Background()
+	e.login(t, "s0", "zero@example.com", "r0")
 	e.quota.errs = []error{nil, &ValidationRequiredError{Reason: reasonValidationRequired, URL: "https://accounts.google.com/v"}}
-	_ = e.module.Refresh(ctx, RefreshTarget{Kind: RefreshCurrent})
-	report = e.module.Refresh(ctx, RefreshTarget{Kind: RefreshCurrent})
+	if report := e.refreshDirect(ctx, RefreshTarget{Kind: RefreshCurrent}); len(report.Outcomes) != 1 || report.Outcomes[0].Snapshot == nil {
+		t.Fatalf("initial refresh = %+v", report.Outcomes)
+	}
+	report := e.refreshDirect(ctx, RefreshTarget{Kind: RefreshCurrent})
 	if !isErr[*ValidationRequiredError](report.Outcomes[0].Err) || !report.Outcomes[0].RetainedStaleSnapshot {
 		t.Fatalf("validation: %+v", report.Outcomes[0])
 	}

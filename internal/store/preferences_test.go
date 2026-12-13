@@ -90,6 +90,7 @@ func allNonDefault() Preferences {
 		ShowsCacheAnalysis:  true,
 		ShowsCreditsBalance: true,
 		ShowsSkills:         true,
+		GeminiQuotaEnabled:  true,
 	}
 }
 
@@ -98,7 +99,7 @@ func TestThirtyFourFieldsAllDifferFromDefaults(t *testing.T) {
 	typ := d.Type()
 	count := 0
 	for i := 0; i < typ.NumField(); i++ {
-		if typ.Field(i).Tag.Get("json") == "" || typ.Field(i).Name == "ModelPricing" || typ.Field(i).Name == "ThemeColor" || typ.Field(i).Name == "FontFamily" || typ.Field(i).Name == "QuotaResetTimeFormat" || typ.Field(i).Name == "ProxyTestURL" || typ.Field(i).Name == "ShowsSpeedAnalysis" || typ.Field(i).Name == "ShowsCacheAnalysis" || typ.Field(i).Name == "ShowsCreditsBalance" || typ.Field(i).Name == "ShowsSkills" || typ.Field(i).Name == "StatusBarProviders" || typ.Field(i).Name == "FloatingWindow" || typ.Field(i).Name == "StatusBar" || typ.Field(i).Name == "PanelProviders" || typ.Field(i).Name == "DisableMainPanelAnimation" || typ.Field(i).Name == "ShareCodexDesktopProjects" || typ.Field(i).Name == "QuotaAlertThresholds" {
+		if typ.Field(i).Tag.Get("json") == "" || typ.Field(i).Name == "ModelPricing" || typ.Field(i).Name == "ThemeColor" || typ.Field(i).Name == "FontFamily" || typ.Field(i).Name == "QuotaResetTimeFormat" || typ.Field(i).Name == "QuotaDisplayMode" || typ.Field(i).Name == "ProxyTestURL" || typ.Field(i).Name == "ShowsSpeedAnalysis" || typ.Field(i).Name == "ShowsCacheAnalysis" || typ.Field(i).Name == "ShowsCreditsBalance" || typ.Field(i).Name == "ShowsSkills" || typ.Field(i).Name == "StatusBarProviders" || typ.Field(i).Name == "FloatingWindow" || typ.Field(i).Name == "StatusBar" || typ.Field(i).Name == "PanelProviders" || typ.Field(i).Name == "DisableMainPanelAnimation" || typ.Field(i).Name == "ShareCodexDesktopProjects" || typ.Field(i).Name == "GeminiQuotaEnabled" || typ.Field(i).Name == "GeminiQuotaCredentialFallback" || typ.Field(i).Name == "QuotaAlertThresholds" {
 			continue // the unexported extra map, and the keys only Go writes
 		}
 		count++
@@ -217,6 +218,52 @@ func TestShareCodexDesktopProjectsPreference(t *testing.T) {
 		t.Fatalf("false was not omitted: %s %v", enc, err)
 	}
 	if _, err := DecodePreferences([]byte(`{"shareCodexDesktopProjects":"true"}`)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestGeminiQuotaEnabledIsWrittenOnlyWhenOff(t *testing.T) {
+	if !mustDecode(t, `{}`).GeminiQuotaEnabled || !DefaultPreferences().GeminiQuotaEnabled {
+		t.Fatal("automatic Gemini quota reads must default to on")
+	}
+	p := mustDecode(t, `{"geminiQuotaEnabled":false}`)
+	if p.GeminiQuotaEnabled {
+		t.Fatal("explicit false was not decoded")
+	}
+	if enc, err := EncodePreferences(p); err != nil || !strings.Contains(string(enc), `"geminiQuotaEnabled":false`) {
+		t.Fatalf("off was not encoded: %s %v", enc, err)
+	}
+	p.GeminiQuotaEnabled = true
+	if enc, err := EncodePreferences(p); err != nil || strings.Contains(string(enc), "geminiQuotaEnabled") {
+		t.Fatalf("on (the default) was written: %s %v", enc, err)
+	}
+	if _, err := DecodePreferences([]byte(`{"geminiQuotaEnabled":"true"}`)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestGeminiQuotaCredentialFallbackRequiresExplicitOptIn(t *testing.T) {
+	for _, doc := range []string{`{}`, `{"geminiQuotaCredentialFallback":null}`, `{"geminiQuotaCredentialFallback":false}`} {
+		p := mustDecode(t, doc)
+		if p.GeminiQuotaCredentialFallback {
+			t.Fatalf("unexpected opt-in for %s", doc)
+		}
+		raw, err := EncodePreferences(p)
+		if err != nil || strings.Contains(string(raw), "geminiQuotaCredentialFallback") {
+			t.Fatalf("disabled fallback was encoded: %s %v", raw, err)
+		}
+	}
+	p := DefaultPreferences()
+	if p.GeminiQuotaCredentialFallback {
+		t.Fatal("fallback is enabled by default")
+	}
+	p.GeminiQuotaCredentialFallback = true
+	raw, err := EncodePreferences(p)
+	if err != nil || !strings.Contains(string(raw), `"geminiQuotaCredentialFallback":true`) ||
+		!mustDecode(t, string(raw)).GeminiQuotaCredentialFallback {
+		t.Fatalf("opt-in did not round trip: %s %v", raw, err)
+	}
+	if _, err := DecodePreferences([]byte(`{"geminiQuotaCredentialFallback":"true"}`)); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("err = %v, want ErrCorrupt", err)
 	}
 }
@@ -869,6 +916,42 @@ func TestQuotaResetTimeFormatIsGoOnlyAndLenient(t *testing.T) {
 	}
 	if ResetTimeExact.Toggled() != ResetTimeRelative || ResetTimeRelative.Toggled() != ResetTimeExact {
 		t.Error("Toggled does not flip the format")
+	}
+}
+
+func TestQuotaDisplayModeIsGoOnlyAndLenient(t *testing.T) {
+	enc, err := EncodePreferences(DefaultPreferences())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(enc), "quotaDisplayMode") {
+		t.Errorf("the default remaining mode is written: %s", enc)
+	}
+	for raw, want := range map[string]QuotaDisplayMode{
+		`"used"`:      QuotaDisplayUsed,
+		`"remaining"`: QuotaDisplayRemaining,
+		`"Used"`:      QuotaDisplayRemaining,
+		`1`:           QuotaDisplayRemaining,
+		`null`:        QuotaDisplayRemaining,
+	} {
+		if got := mustDecode(t, `{"quotaDisplayMode":`+raw+`}`); got.QuotaDisplayMode != want {
+			t.Errorf("quotaDisplayMode %s decoded to %q, want %q", raw, got.QuotaDisplayMode, want)
+		}
+	}
+	p := DefaultPreferences()
+	p.QuotaDisplayMode = QuotaDisplayUsed
+	if enc, err = EncodePreferences(p); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(enc), `"quotaDisplayMode":"used"`) {
+		t.Errorf("used mode was not encoded: %s", enc)
+	}
+	if got := mustDecode(t, string(enc)); got.QuotaDisplayMode != QuotaDisplayUsed {
+		t.Errorf("round trip = %q", got.QuotaDisplayMode)
+	}
+	p.QuotaDisplayMode = "bogus"
+	if p.Normalize(); p.QuotaDisplayMode != QuotaDisplayRemaining {
+		t.Errorf("normalized bogus mode = %q", p.QuotaDisplayMode)
 	}
 }
 

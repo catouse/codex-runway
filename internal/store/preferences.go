@@ -104,6 +104,9 @@ type Preferences struct {
 	// QuotaResetTimeFormat is Go-only too: omitted for the relative countdown,
 	// and an unreadable value falls back to it.
 	QuotaResetTimeFormat ResetTimeFormat `json:"quotaResetTimeFormat,omitempty"`
+	// QuotaDisplayMode is Go-only too: omitted for remaining percentage, and an
+	// unreadable value falls back to it.
+	QuotaDisplayMode QuotaDisplayMode `json:"quotaDisplayMode,omitempty"`
 	// ProxyTestURL is Go-only as well: the site "Test Connection" fetches,
 	// omitted for DefaultProxyTestURL, and an unreadable value falls back to it.
 	ProxyTestURL string `json:"proxyTestURL,omitempty"`
@@ -136,6 +139,12 @@ type Preferences struct {
 	// local projects into the account Codex switches to. It is omitted while
 	// off.
 	ShareCodexDesktopProjects bool `json:"shareCodexDesktopProjects,omitempty"`
+	// GeminiQuotaEnabled reads the current Gemini quota on the global refresh
+	// interval. This Go-only preference defaults to on and is only written when off.
+	GeminiQuotaEnabled bool `json:"geminiQuotaEnabled"`
+	// GeminiQuotaCredentialFallback opts into direct Gemini quota reads when
+	// the official CLI is unavailable.
+	GeminiQuotaCredentialFallback bool `json:"geminiQuotaCredentialFallback,omitempty"`
 
 	// extra holds keys this version does not know, written back unchanged so
 	// that older and newer apps sharing the domain do not erase each other's
@@ -176,6 +185,7 @@ func DefaultPreferences() Preferences {
 		ShowsCacheAnalysis:                        true,
 		ShowsCreditsBalance:                       true,
 		ShowsSkills:                               true,
+		GeminiQuotaEnabled:                        true,
 		TokenUsageChartStyle:                      ChartStyleHeatmap,
 		RateLimitResetTodayRefreshIntervalSeconds: DefaultRateLimitResetTodayRefreshIntervalSeconds,
 		AutomaticallyChecksForUpdates:             true,
@@ -254,6 +264,9 @@ func (p *Preferences) Normalize() {
 	p.FontFamily = NormalizeFontFamily(p.FontFamily)
 	if !p.QuotaResetTimeFormat.Valid() {
 		p.QuotaResetTimeFormat = ResetTimeRelative
+	}
+	if !p.QuotaDisplayMode.Valid() {
+		p.QuotaDisplayMode = QuotaDisplayRemaining
 	}
 	p.ProxyTestURL = NormalizeProxyTestURL(p.ProxyTestURL)
 	p.normalizeStatusBarProviders()

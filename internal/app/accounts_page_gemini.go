@@ -16,6 +16,11 @@ func renderGeminiAccounts(c *ui.Context, u *settingsUI, f *accountForm, rt *live
 	l := u.L()
 	view := rt.svc.Snapshot().Gemini.Accounts
 	panelAccountStatus(c, l, view)
+	var agyPath string
+	if rt.geminiReady() {
+		agyPath = rt.geminiMod.AGYQuotaPath()
+	}
+	geminiQuotaToggles(c, u, f, agyPath)
 	rows := view.Sidebar
 	folder := accountFolder{l.Text(l10n.KeyGeminiFolder), rt.geminiFolder()}
 	accountToolbar(c, u, f, accountCountTitle(l, len(rows)), folder, func(m *ui.Menu) {
@@ -49,6 +54,52 @@ func renderGeminiAccounts(c *ui.Context, u *settingsUI, f *accountForm, rt *live
 	})
 }
 
+func geminiQuotaToggles(c *ui.Context, u *settingsUI, f *accountForm, agyPath string) {
+	s, l := u.s, u.L()
+	p := s.Prefs()
+	disabled := s.ReadOnly() || f.busy
+	settingsGroup(c, "", "", nil, func(row rowFunc) {
+		auto := l.Text(l10n.KeyGeminiQuotaReads)
+		row(auto, l.Text(l10n.KeyGeminiQuotaReadsHint), func() {
+			if on, changed := toggle(c, "gemini-quota-reads", auto, p.GeminiQuotaEnabled, disabled); changed {
+				s.SetGeminiQuotaEnabled(on)
+			}
+		})
+		fallback := l.Text(l10n.KeyGeminiQuotaCredentialFallback)
+		row(fallback, l.Text(l10n.KeyGeminiQuotaCredentialFallbackHint), func() {
+			on, changed := toggle(c, "gemini-quota-credential-fallback", fallback, p.GeminiQuotaCredentialFallback, disabled)
+			if changed {
+				u.changeGeminiQuotaCredentialFallback(f, on)
+			}
+		}, func() {
+			status, tone := l.Text(l10n.KeyGeminiQuotaAGYMissing), toneRed
+			if agyPath != "" {
+				status, tone = l.Textf(l10n.KeyGeminiQuotaAGYDetected, agyPath), toneGreen
+			}
+			ui.Text(c, status).FontSize(11).TextColor(resolveTag(c.Theme(), tone).foreground).MaxLines(2).Tooltip(status)
+		})
+	})
+}
+
+func (u *settingsUI) changeGeminiQuotaCredentialFallback(f *accountForm, on bool) {
+	if !on {
+		u.s.SetGeminiQuotaCredentialFallback(false)
+		return
+	}
+	l := u.L()
+	u.accountAct(f, "", func() string {
+		confirmed, err := confirmDialog(l, l.Text(l10n.KeyGeminiQuotaCredentialFallbackConfirmTitle),
+			l.Text(l10n.KeyGeminiQuotaCredentialFallbackConfirmMessage), "", l.Text(l10n.KeyGeminiQuotaCredentialFallbackConfirm))
+		if err != nil {
+			return accountFailure(l, l.Text(l10n.KeyStatusError), err)
+		}
+		if confirmed {
+			u.post(func() { u.s.SetGeminiQuotaCredentialFallback(true) })
+		}
+		return ""
+	})
+}
+
 // geminiFolder holds the official Antigravity login files; "" without a store.
 func (rt *liveApp) geminiFolder() string {
 	if !rt.geminiReady() || rt.geminiMod.Store.Official == nil || len(rt.geminiMod.Store.Official.Files) == 0 {
@@ -67,7 +118,7 @@ func renderGeminiAccountRow(c *ui.Context, u *settingsUI, f *accountForm, rt *li
 		}
 	}
 	accountSettingsRow(c, l, accountIdentityView{account: acc, current: acc.ID == current, privacy: priv, provider: store.ProviderGemini, geminiQuota: quota, quota: quotaOptionsFor(u.s.Prefs(), false)}, func() {
-		if accountRefreshButton(c, l, f, acc.ID, rt == nil).Clicked() {
+		if accountRefreshButton(c, l, f, acc.ID, !rt.geminiReady()).Clicked() {
 			id := acc.ID
 			u.accountRefresh(f, id, func() string {
 				return rt.geminiRefresh(l, gemini.RefreshTarget{Kind: gemini.RefreshAccount, ID: id})
@@ -79,7 +130,7 @@ func renderGeminiAccountRow(c *ui.Context, u *settingsUI, f *accountForm, rt *li
 
 func geminiRowActions(u *settingsUI, f *accountForm, rt *liveApp, acc codex.ManagedAccount, place rowPlace, name string, current bool) []rowAction {
 	l := u.L()
-	out := []rowAction{makeCurrentAction(l, l10n.KeyAccountsMakeCurrent, l10n.KeyAccountsCurrent, current, func() {
+	out := []rowAction{makeCurrentAction(l, l10n.KeyGeminiMakeCurrent, l10n.KeyAccountsCurrent, current, func() {
 		f.mode, f.editID, f.switchName = "gemini-switch", acc.ID, name
 		f.restartAfterSwitch = codexRestartDefault
 	})}

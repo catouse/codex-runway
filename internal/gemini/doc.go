@@ -54,24 +54,61 @@
 // new refresh token or id_token keeps the old ones. invalid_grant means the
 // user has to sign in again.
 //
-// A quota reading is loadCodeAssist (onboardUser with polling when no
-// project is assigned; the placeholder project "aicode-consumers" counts as
-// none), then retrieveUserQuotaSummary and fetchAvailableModels. Requests
-// go to the daily Cloud Code host unless the account uses the GCP terms of
-// service with a real project, which uses the production host; the
+// When installed, agy reads quota for the locally identified official
+// account. The CLI output is attributed only if its official login still
+// matches that account. Both quota and ACP plan invocations route their
+// network traffic through Quosparr's netx proxy bridge (stripping inherited
+// proxy environment variables so real proxy credentials never enter the child
+// process, and failing closed when netx is blocked), disable agy's background
+// auto-updater via AGY_CLI_DISABLE_AUTO_UPDATE=true (stripping inherited
+// overrides), and run inside a managed process tree (a non-breakaway Job
+// Object on Windows, a process group on Unix) so timeouts, cancellations, and
+// completion never leave orphan descendants behind. RefreshAll skips other
+// accounts and leaves their cache and metadata intact. Sync follows the
+// official login without reading quota and can resolve accounts that lack a
+// local identity.
+//
+// The usage output has no plan, so an agy reading takes it from the CLI's
+// ACP server ("agy acp"): initialize, and only when it announces
+// _meta.antigravity.tier, authenticate, whose response carries
+// _meta.antigravity.tier {id, name}; the id goes through the tier rule below.
+// The server persists the authenticate method in
+// antigravity-cli/cache/acp-auth-state.json, so a saved oauth-personal or
+// oauth-business choice is reused, any other saved method skips the request,
+// and with nothing saved only a consumer login (auth_method "consumer" or
+// unset) asks with oauth-personal. Scheduled reads reuse a known cached plan;
+// an ACP failure keeps the cached plan and never fails the quota reading. The
+// plan falls under the same before-and-after login check as the quota.
+//
+// Direct credential requests to Cloud Code require explicit opt-in and an
+// absent agy CLI. On that path RefreshAll reads each managed account in
+// order, even without a current login. A non-current account uses its
+// managed copy. An installed CLI's failure does not trigger a direct read.
+// RefreshCurrent, RefreshAccount and RefreshAll are on-demand operations.
+// RefreshScheduled reads the current account and honors direct HTTP 429
+// backoff. Skipped reads retain cached quota without recording an error.
+//
+// A direct quota reading is exactly two requests: loadCodeAssist, then
+// retrieveUserQuotaSummary. Accounts are never onboarded and the model list
+// is never requested; snapshots cached by earlier versions may still carry
+// models. Requests go to the daily Cloud Code host unless the account uses
+// the GCP terms of service with a real project (the placeholder project
+// "aicode-consumers" counts as none), which uses the production host; the
 // QUOSPARR_DEV_GEMINI_CLOUDCODE_URL environment variable overrides both. A
 // 401 is retried once after a forced token refresh; a 403 carrying
 // VALIDATION_REQUIRED, SUBSCRIPTION_REQUIRED or a validation_url is its own
-// error, and the link is kept in the cached snapshot; a 429 backs off per
-// account (Retry-After, else 5 minutes doubling to an hour). The tier is
-// paidTier.id, else currentTier.id: "ultra" in it is Ultra, "pro" is Pro,
-// anything else Free, nothing Unknown.
+// error, and the link is kept in the cached snapshot. A 429 delays scheduled
+// reads of that account (Retry-After, else 5 minutes doubling to an hour).
+// Manual reads return the server result during the wait. A successful read
+// clears backoff for that account. The tier is paidTier.id, else
+// currentTier.id: "ultra" in it is Ultra, "pro" is Pro, anything else Free,
+// nothing Unknown.
 //
-// Quota summary and model-list requests identify the desktop subclient as
+// Quota summary requests identify the desktop subclient as
 // "antigravity/hub/<version>". Cloud Code filters the returned quota pools
-// and models by this identity; omitting "hub" can hide the independent
-// Gemini 4 Argon pool of Pro accounts. Pools follow the service response;
-// accounts with a shared Gemini pool do not get a synthetic Argon bucket.
+// by this identity; omitting "hub" can hide the independent Gemini 4 Argon
+// pool of Pro accounts. Pools follow the service response; accounts with a
+// shared Gemini pool do not get a synthetic Argon bucket.
 //
 // # Local sessions
 //
